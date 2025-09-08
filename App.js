@@ -8,6 +8,7 @@ import { ThemeProvider } from "./src/contexts/ThemeContext";
 import { ToastProvider } from "./src/contexts/ToastContext";
 import { LocationProvider } from "./src/contexts/LocationContext";
 import { PrinterProvider } from "./src/contexts/PrinterContext";
+import { AppStartupSync } from "./src/components/AppStartupSync";
 import RootNavigator from "./src/navigation/RootNavigator";
 
 export default function App() {
@@ -18,10 +19,12 @@ export default function App() {
           <LocationProvider>
             <PrinterProvider>
               <ToastProvider>
-                <NavigationContainer>
-                  <StatusBar style="auto" />
-                  <RootNavigator />
-                </NavigationContainer>
+                <AppStartupSync>
+                  <NavigationContainer>
+                    <StatusBar style="auto" />
+                    <RootNavigator />
+                  </NavigationContainer>
+                </AppStartupSync>
               </ToastProvider>
             </PrinterProvider>
           </LocationProvider>

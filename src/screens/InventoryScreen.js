@@ -12,11 +12,11 @@ import {
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useTheme } from "../contexts/ThemeContext";
 import { AuthContext } from "../contexts/AuthContext";
-import { collection, query, orderBy, onSnapshot } from "firebase/firestore";
-import { firestoreDb } from "../config/firebase";
 import { Card } from "../components/ui/Card";
 import { Ionicons } from "@expo/vector-icons";
 import { SearchBar } from "../components/ui/SearchBar";
+import { LocalStorage } from "../utils/local-storage";
+import { OfflineSync } from "../utils/offline-sync";
 
 const InventoryScreen = ({ navigation }) => {
   const { theme } = useTheme();
@@ -27,6 +27,22 @@ const InventoryScreen = ({ navigation }) => {
   const [loading, setLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState("");
   const [assignedCategories, setAssignedCategories] = useState([]);
+  const [isOnline, setIsOnline] = useState(false);
+  const [syncing, setSyncing] = useState(false);
+
+  useEffect(() => {
+    OfflineSync.init();
+
+    const unsubscribe = OfflineSync.addNetworkListener((online) => {
+      setIsOnline(online);
+      if (online && userData?.assignedCategories) {
+        // Auto-sync when coming online
+        handleAutoSync();
+      }
+    });
+
+    return unsubscribe;
+  }, []);
 
   useEffect(() => {
     if (!userData || !userData.assignedCategories) {
@@ -34,7 +50,6 @@ const InventoryScreen = ({ navigation }) => {
       return;
     }
 
-    // Get user's assigned categories
     const userCategories = userData.assignedCategories || [];
     setAssignedCategories(userCategories);
 
@@ -43,101 +58,96 @@ const InventoryScreen = ({ navigation }) => {
       return;
     }
 
-    // Query all inventory items first, then filter by assigned categories
-    const inventoryQuery = query(
-      collection(firestoreDb, "POS-inventory"),
-      orderBy("createdAt", "desc")
-    );
-
-    const unsubscribe = onSnapshot(inventoryQuery, (querySnapshot) => {
-      const allInventoryData = [];
-
-      querySnapshot.forEach((doc) => {
-        allInventoryData.push({
-          id: doc.id,
-          ...doc.data(),
-        });
-      });
-
-      // Filter inventory items that belong to user's assigned categories
-      const filteredInventoryData = allInventoryData.filter((item) => {
-        return userCategories.some((assignedCategory) => {
-          // Normalize both strings for comparison
-          const itemCategory = (item.category || "").trim().toLowerCase();
-          const userCategory = assignedCategory.trim().toLowerCase();
-
-          // Check for exact match, partial match, or if one contains the other
-          return (
-            itemCategory === userCategory ||
-            itemCategory.includes(userCategory) ||
-            userCategory.includes(itemCategory)
-          );
-        });
-      });
-
-      console.log("=== DETAILED CATEGORY MATCHING ===");
-      userCategories.forEach((userCat) => {
-        console.log(`User category: "${userCat}"`);
-        allInventoryData.forEach((item) => {
-          const itemCat = item.category || "";
-          const userCatLower = userCat.trim().toLowerCase();
-          const itemCatLower = itemCat.trim().toLowerCase();
-          const matches =
-            itemCatLower === userCatLower ||
-            itemCatLower.includes(userCatLower) ||
-            userCatLower.includes(itemCatLower);
-          console.log(
-            `  Item "${item.productName}" category: "${itemCat}" - Match: ${matches}`
-          );
-        });
-      });
-      console.log("=== END DETAILED MATCHING ===");
-
-      console.log("All inventory items:", allInventoryData.length);
-      console.log("User assigned categories:", userCategories);
-      console.log("Filtered inventory items:", filteredInventoryData.length);
-      console.log(
-        "Sample items:",
-        allInventoryData.slice(0, 3).map((item) => ({
-          id: item.id,
-          category: item.category,
-          name: item.productName,
-        }))
-      );
-
-      setInventory(filteredInventoryData);
-      setFilteredInventory(filteredInventoryData);
-      setLoading(false);
-    });
-
-    return () => unsubscribe();
+    loadInventoryData(userCategories);
   }, [userData]);
 
-  // Debug logging to help identify the issue
-  useEffect(() => {
-    console.log("=== INVENTORY SCREEN DEBUG ===");
-    console.log("User Data:", userData);
-    console.log("Assigned Categories:", assignedCategories);
-    console.log("Inventory Items:", inventory.length);
-    console.log("Filtered Inventory:", filteredInventory.length);
+  const loadInventoryData = async (userCategories) => {
+    try {
+      setLoading(true);
 
-    if (inventory.length > 0) {
-      console.log("Sample inventory items:");
-      inventory.slice(0, 5).forEach((item, index) => {
-        console.log(
-          `${index + 1}. ${item.productName} - Category: "${item.category}"`
+      // Load from local storage first
+      const localInventory = await LocalStorage.getInventory();
+      console.log("[v0] Loaded local inventory:", localInventory.length);
+
+      if (localInventory.length > 0) {
+        const filteredLocalInventory = localInventory.filter((item) =>
+          userCategories.includes(item.category)
         );
-      });
-    }
+        console.log(
+          "[v0] Filtered local inventory:",
+          filteredLocalInventory.length
+        );
 
-    if (assignedCategories.length > 0) {
-      console.log("User assigned categories:");
-      assignedCategories.forEach((cat, index) => {
-        console.log(`${index + 1}. "${cat}"`);
-      });
+        setInventory(filteredLocalInventory);
+        setFilteredInventory(filteredLocalInventory);
+        setLoading(false);
+      }
+
+      // Try to sync if online
+      if (OfflineSync.isOnline) {
+        await handleAutoSync(userCategories);
+      } else {
+        setLoading(false);
+      }
+    } catch (error) {
+      console.error("[v0] Error loading inventory:", error);
+      setLoading(false);
     }
-    console.log("=== END DEBUG ===");
-  }, [userData, assignedCategories, inventory, filteredInventory]);
+  };
+
+  const handleAutoSync = async (categories = assignedCategories) => {
+    if (!user || !categories.length || syncing) return;
+
+    try {
+      setSyncing(true);
+      const result = await OfflineSync.autoSyncIfNeeded(user.uid, categories);
+
+      if (result.success && result.download?.inventory) {
+        const filteredInventory = result.download.inventory.filter((item) =>
+          categories.includes(item.category)
+        );
+        console.log(
+          "[v0] Filtered synced inventory:",
+          filteredInventory.length
+        );
+
+        setInventory(filteredInventory);
+        setFilteredInventory(filteredInventory);
+        console.log("[v0] Inventory updated from sync");
+      }
+    } catch (error) {
+      console.error("[v0] Auto-sync error:", error);
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  const handleManualSync = async () => {
+    if (!user || !assignedCategories.length || !OfflineSync.isOnline) return;
+
+    try {
+      setSyncing(true);
+      const result = await OfflineSync.syncAll(user.uid, assignedCategories);
+
+      if (result.success && result.download?.inventory) {
+        const filteredInventory = result.download.inventory.filter((item) =>
+          assignedCategories.includes(item.category)
+        );
+        console.log(
+          "[v0] Filtered manual sync inventory:",
+          filteredInventory.length
+        );
+
+        setInventory(filteredInventory);
+        setFilteredInventory(filteredInventory);
+        console.log("[v0] Manual sync completed");
+      }
+    } catch (error) {
+      console.error("[v0] Manual sync error:", error);
+    } finally {
+      setSyncing(false);
+    }
+  };
 
   useEffect(() => {
     if (searchQuery.trim() === "") {
@@ -167,17 +177,7 @@ const InventoryScreen = ({ navigation }) => {
     }
   };
 
-  const getStockStatus = (quantity) => {
-    if (quantity <= 0)
-      return { status: "Out of Stock", color: theme.colors.error };
-    if (quantity <= 10)
-      return { status: "Low Stock", color: theme.colors.warning };
-    return { status: "In Stock", color: theme.colors.primary };
-  };
-
   const renderInventoryItem = ({ item }) => {
-    const stockStatus = getStockStatus(item.quantity || 0);
-
     return (
       <TouchableOpacity
         onPress={() => navigation.navigate("InventoryDetails", { item })}
@@ -210,32 +210,20 @@ const InventoryScreen = ({ navigation }) => {
               <Text style={[styles.itemPrice, { color: theme.colors.primary }]}>
                 D {item.price || 0}
               </Text>
-              <Text style={[styles.lastUpdated, { color: theme.colors.gray }]}>
-                {item.lastSold ? "Recently sold" : "Never sold"}
-              </Text>
             </View>
           </View>
 
           <View style={styles.itemFooter}>
-            <View style={styles.stockInfo}>
-              <Text style={[styles.stockLabel, { color: theme.colors.gray }]}>
-                Stock:
-              </Text>
-              <Text
-                style={[styles.stockQuantity, { color: stockStatus.color }]}
-              >
-                {item.quantity || 0} units
-              </Text>
-            </View>
-
             <View
               style={[
                 styles.statusBadge,
-                { backgroundColor: stockStatus.color + "20" },
+                { backgroundColor: theme.colors.primary + "20" },
               ]}
             >
-              <Text style={[styles.statusText, { color: stockStatus.color }]}>
-                {stockStatus.status}
+              <Text
+                style={[styles.statusText, { color: theme.colors.primary }]}
+              >
+                Available
               </Text>
             </View>
           </View>
@@ -244,6 +232,53 @@ const InventoryScreen = ({ navigation }) => {
     );
   };
 
+  const renderStats = () => {
+    const totalItems = inventory.length;
+
+    return (
+      <View style={styles.statsContainer}>
+        <View style={[styles.statCard, { backgroundColor: theme.colors.card }]}>
+          <Text style={[styles.statValue, { color: theme.colors.text }]}>
+            {totalItems}
+          </Text>
+          <Text style={[styles.statLabel, { color: theme.colors.gray }]}>
+            Total Items
+          </Text>
+        </View>
+
+        <View style={[styles.statCard, { backgroundColor: theme.colors.card }]}>
+          <Text style={[styles.statValue, { color: theme.colors.primary }]}>
+            {totalItems}
+          </Text>
+          <Text style={[styles.statLabel, { color: theme.colors.gray }]}>
+            Available
+          </Text>
+        </View>
+
+        <View style={[styles.statCard, { backgroundColor: theme.colors.card }]}>
+          <Ionicons
+            name={isOnline ? "wifi" : "wifi-off"}
+            size={20}
+            color={isOnline ? theme.colors.primary : theme.colors.error}
+          />
+          <Text style={[styles.statLabel, { color: theme.colors.gray }]}>
+            {isOnline ? "Online" : "Offline"}
+          </Text>
+        </View>
+
+        {syncing && (
+          <View
+            style={[styles.statCard, { backgroundColor: theme.colors.card }]}
+          >
+            <ActivityIndicator size="small" color={theme.colors.primary} />
+            <Text style={[styles.statLabel, { color: theme.colors.gray }]}>
+              Syncing
+            </Text>
+          </View>
+        )}
+      </View>
+    );
+  };
   const renderEmptyState = () => {
     if (assignedCategories.length === 0) {
       return (
@@ -276,60 +311,6 @@ const InventoryScreen = ({ navigation }) => {
       </View>
     );
   };
-
-  const renderStats = () => {
-    const totalItems = inventory.length;
-    const inStock = inventory.filter(
-      (item) => (item.quantity || 0) > 10
-    ).length;
-    const lowStock = inventory.filter(
-      (item) => (item.quantity || 0) <= 10 && (item.quantity || 0) > 0
-    ).length;
-    const outOfStock = inventory.filter(
-      (item) => (item.quantity || 0) <= 0
-    ).length;
-
-    return (
-      <View style={styles.statsContainer}>
-        <View style={[styles.statCard, { backgroundColor: theme.colors.card }]}>
-          <Text style={[styles.statValue, { color: theme.colors.text }]}>
-            {totalItems}
-          </Text>
-          <Text style={[styles.statLabel, { color: theme.colors.gray }]}>
-            Total Items
-          </Text>
-        </View>
-
-        <View style={[styles.statCard, { backgroundColor: theme.colors.card }]}>
-          <Text style={[styles.statValue, { color: theme.colors.primary }]}>
-            {inStock}
-          </Text>
-          <Text style={[styles.statLabel, { color: theme.colors.gray }]}>
-            In Stock
-          </Text>
-        </View>
-
-        <View style={[styles.statCard, { backgroundColor: theme.colors.card }]}>
-          <Text style={[styles.statValue, { color: theme.colors.warning }]}>
-            {lowStock}
-          </Text>
-          <Text style={[styles.statLabel, { color: theme.colors.gray }]}>
-            Low Stock
-          </Text>
-        </View>
-
-        <View style={[styles.statCard, { backgroundColor: theme.colors.card }]}>
-          <Text style={[styles.statValue, { color: theme.colors.error }]}>
-            {outOfStock}
-          </Text>
-          <Text style={[styles.statLabel, { color: theme.colors.gray }]}>
-            Out of Stock
-          </Text>
-        </View>
-      </View>
-    );
-  };
-
   const renderAssignedCategories = () => {
     if (assignedCategories.length === 0) return null;
 
@@ -368,21 +349,6 @@ const InventoryScreen = ({ navigation }) => {
     );
   };
 
-  if (loading) {
-    return (
-      <SafeAreaView
-        style={[styles.container, { backgroundColor: theme.colors.background }]}
-      >
-        <View style={styles.loadingContainer}>
-          <ActivityIndicator size="large" color={theme.colors.primary} />
-          <Text style={[styles.loadingText, { color: theme.colors.text }]}>
-            Loading inventory...
-          </Text>
-        </View>
-      </SafeAreaView>
-    );
-  }
-
   return (
     <SafeAreaView
       style={[styles.container, { backgroundColor: theme.colors.background }]}
@@ -391,6 +357,23 @@ const InventoryScreen = ({ navigation }) => {
         <Text style={[styles.headerTitle, { color: theme.colors.text }]}>
           Inventory ({filteredInventory.length})
         </Text>
+
+        {isOnline && (
+          <TouchableOpacity
+            style={[
+              styles.syncButton,
+              { backgroundColor: theme.colors.primary },
+            ]}
+            onPress={handleManualSync}
+            disabled={syncing}
+          >
+            <Ionicons
+              name={syncing ? "sync" : "refresh"}
+              size={20}
+              color="white"
+            />
+          </TouchableOpacity>
+        )}
       </View>
 
       {assignedCategories.length > 0 && (
@@ -404,7 +387,6 @@ const InventoryScreen = ({ navigation }) => {
       )}
 
       {renderAssignedCategories()}
-
       {assignedCategories.length > 0 && renderStats()}
 
       <FlatList
@@ -420,6 +402,14 @@ const InventoryScreen = ({ navigation }) => {
 };
 
 const styles = StyleSheet.create({
+  syncButton: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    justifyContent: "center",
+    alignItems: "center",
+    marginLeft: 8,
+  },
   container: {
     flex: 1,
   },

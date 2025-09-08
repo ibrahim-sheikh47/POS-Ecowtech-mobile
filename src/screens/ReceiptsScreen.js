@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useContext } from "react";
+import { useState, useEffect, useContext, useCallback } from "react";
 import {
   View,
   Text,
@@ -12,15 +12,23 @@ import {
 import { SafeAreaView } from "react-native-safe-area-context";
 import { AuthContext } from "../contexts/AuthContext";
 import { useTheme } from "../contexts/ThemeContext";
-import { collection, query, where, orderBy, getDocs } from "firebase/firestore";
+import { collection, query, where, getDocs } from "firebase/firestore";
 import { firestoreDb } from "../config/firebase";
 import { Card } from "../components/ui/Card";
 import { Button } from "../components/ui/Button";
 import { Ionicons } from "@expo/vector-icons";
 import { SearchBar } from "../components/ui/SearchBar";
+import {
+  getStoredReceipts,
+  storeReceipts,
+  isOnline,
+  addNetworkListener,
+  removeNetworkListener,
+} from "../utils/local-storage";
+import { OfflineSync } from "../utils/offline-sync";
 
 const ReceiptsScreen = ({ navigation }) => {
-  const { user } = useContext(AuthContext);
+  const { user, userData } = useContext(AuthContext);
   const { theme } = useTheme();
 
   const [receipts, setReceipts] = useState([]);
@@ -28,80 +36,171 @@ const ReceiptsScreen = ({ navigation }) => {
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
+  const [networkStatus, setNetworkStatus] = useState(true);
+  const [syncing, setSyncing] = useState(false);
+  const [syncStatus, setSyncStatus] = useState(null);
 
-  const loadReceipts = async () => {
+  // Helper function to deduplicate receipts
+  const deduplicateReceipts = (receiptsArray) => {
+    const seen = new Set();
+    return receiptsArray.filter((receipt) => {
+      // Use serial number OR firebase id as unique key
+      const identifier = receipt.serial || receipt.id;
+      if (!identifier) return true; // keep if nothing to compare
+
+      if (seen.has(identifier)) {
+        console.log("[v0] Removing duplicate receipt:", identifier);
+        return false;
+      }
+      seen.add(identifier);
+      return true;
+    });
+  };
+
+  const loadReceipts = useCallback(async () => {
     if (!user) return;
 
     try {
       setLoading(true);
+      const online = await isOnline();
+      setNetworkStatus(online);
 
-      const receiptsQuery = query(
-        collection(firestoreDb, "POS-receipts"),
-        where("userId", "==", user.uid)
-      );
+      if (online) {
+        console.log("[v0] Loading receipts from Firebase (online)");
 
-      const querySnapshot = await getDocs(receiptsQuery);
-      const receiptsData = [];
+        const receiptsQuery = query(
+          collection(firestoreDb, "POS-receipts"),
+          where("userId", "==", user.uid)
+        );
 
-      querySnapshot.forEach((doc) => {
-        receiptsData.push({
-          id: doc.id,
-          ...doc.data(),
+        const querySnapshot = await getDocs(receiptsQuery);
+        const receiptsData = [];
+
+        querySnapshot.forEach((doc) => {
+          receiptsData.push({
+            id: doc.id,
+            ...doc.data(),
+          });
         });
-      });
 
-      setReceipts(receiptsData);
-      setFilteredReceipts(receiptsData);
+        // Deduplicate before sorting
+        const uniqueReceipts = deduplicateReceipts(receiptsData);
+
+        uniqueReceipts.sort((a, b) => {
+          const dateA = a.createdAt?.toDate
+            ? a.createdAt.toDate()
+            : new Date(a.createdAt);
+          const dateB = b.createdAt?.toDate
+            ? b.createdAt.toDate()
+            : new Date(b.createdAt);
+          return dateB - dateA;
+        });
+
+        // Use the new merge function which handles deduplication properly
+        const mergedReceipts = await storeReceipts(uniqueReceipts);
+        console.log(
+          "[v0] Merged and saved",
+          mergedReceipts.length,
+          "unique receipts to local storage"
+        );
+
+        setReceipts(mergedReceipts);
+        setFilteredReceipts(mergedReceipts);
+      } else {
+        console.log("[v0] Loading receipts from local storage (offline)");
+        const localReceipts = await getStoredReceipts();
+
+        // Deduplicate local receipts too
+        const uniqueLocalReceipts = deduplicateReceipts(localReceipts);
+
+        console.log(
+          "[v0] Found",
+          uniqueLocalReceipts.length,
+          "unique receipts in local storage"
+        );
+
+        setReceipts(uniqueLocalReceipts);
+        setFilteredReceipts(uniqueLocalReceipts);
+      }
     } catch (error) {
       console.error("Error loading receipts:", error);
 
-      // If the error is about missing index, try a simpler query
-      if (
-        error.code === "failed-precondition" &&
-        error.message.includes("index")
-      ) {
-        console.log("Trying fallback query without orderBy...");
-        try {
-          const fallbackQuery = query(
-            collection(firestoreDb, "POS-receipts"),
-            where("userId", "==", user.uid)
-          );
+      console.log("[v0] Error occurred, trying local storage fallback");
+      try {
+        const localReceipts = await getStoredReceipts();
+        const uniqueLocalReceipts = deduplicateReceipts(localReceipts);
 
-          const fallbackSnapshot = await getDocs(fallbackQuery);
-          const receiptsData = [];
-
-          fallbackSnapshot.forEach((doc) => {
-            receiptsData.push({
-              id: doc.id,
-              ...doc.data(),
-            });
-          });
-
-          // Sort in JavaScript instead
-          receiptsData.sort((a, b) => {
-            const dateA = a.createdAt?.toDate
-              ? a.createdAt.toDate()
-              : new Date(a.createdAt);
-            const dateB = b.createdAt?.toDate
-              ? b.createdAt.toDate()
-              : new Date(b.createdAt);
-            return dateB - dateA; // desc order
-          });
-
-          setReceipts(receiptsData);
-          setFilteredReceipts(receiptsData);
-        } catch (fallbackError) {
-          console.error("Fallback query also failed:", fallbackError);
-        }
+        console.log(
+          "[v0] Fallback: Found",
+          uniqueLocalReceipts.length,
+          "unique receipts in local storage"
+        );
+        setReceipts(uniqueLocalReceipts);
+        setFilteredReceipts(uniqueLocalReceipts);
+      } catch (localError) {
+        console.error("Local storage fallback failed:", localError);
       }
     } finally {
       setLoading(false);
     }
+  }, [user]);
+
+  const performSync = async () => {
+    if (!networkStatus || syncing) return;
+
+    try {
+      setSyncing(true);
+      console.log("[v0] Starting sync process...");
+
+      const uploadResult = await OfflineSync.uploadPendingReceipts();
+
+      if (uploadResult.success && uploadResult.syncedCount > 0) {
+        setSyncStatus(`Synced ${uploadResult.syncedCount} receipts to server`);
+        console.log(
+          `[v0] Successfully synced ${uploadResult.syncedCount} receipts`
+        );
+      }
+
+      // Reload receipts after sync to get the latest data
+      await loadReceipts();
+
+      if (uploadResult.errors && uploadResult.errors.length > 0) {
+        console.warn("[v0] Some receipts failed to sync:", uploadResult.errors);
+        setSyncStatus(
+          `Synced ${uploadResult.syncedCount} receipts, ${uploadResult.errors.length} failed`
+        );
+      } else if (uploadResult.syncedCount === 0) {
+        setSyncStatus("All receipts are up to date");
+      }
+    } catch (error) {
+      console.error("[v0] Sync failed:", error);
+      setSyncStatus("Sync failed - will retry later");
+    } finally {
+      setSyncing(false);
+      setTimeout(() => setSyncStatus(null), 3000);
+    }
   };
 
   useEffect(() => {
+    const handleNetworkChange = async (status) => {
+      console.log("[v0] Network status changed:", status);
+      setNetworkStatus(status);
+
+      if (status) {
+        console.log("[v0] Back online, starting sync process");
+        await performSync();
+      }
+    };
+
+    const networkListener = addNetworkListener(handleNetworkChange);
+
+    // Load receipts only once when component mounts or user changes
     loadReceipts();
-  }, [user]);
+
+    return () => {
+      removeNetworkListener(handleNetworkChange);
+    };
+  }, [user?.uid, loadReceipts]); // Only depend on user.uid, not the entire user object
 
   useEffect(() => {
     if (searchQuery.trim() === "") {
@@ -120,7 +219,11 @@ const ReceiptsScreen = ({ navigation }) => {
 
   const onRefresh = async () => {
     setRefreshing(true);
-    await loadReceipts();
+    if (networkStatus) {
+      await performSync();
+    } else {
+      await loadReceipts();
+    }
     setRefreshing(false);
   };
 
@@ -158,22 +261,32 @@ const ReceiptsScreen = ({ navigation }) => {
           </View>
         </View>
 
-        {/* {item.customerName && (
-          <Text style={[styles.customerName, { color: theme.colors.gray }]}>
-            Customer: {item.customerName}
-          </Text>
-        )} */}
-
         <View style={styles.receiptFooter}>
-          <View
-            style={[
-              styles.statusBadge,
-              { backgroundColor: theme.colors.primary + "30" },
-            ]}
-          >
-            <Text style={[styles.statusText, { color: theme.colors.primary }]}>
-              Printed
-            </Text>
+          <View style={styles.statusContainer}>
+            <View
+              style={[
+                styles.statusBadge,
+                { backgroundColor: theme.colors.primary + "30" },
+              ]}
+            >
+              <Text
+                style={[styles.statusText, { color: theme.colors.primary }]}
+              >
+                Printed
+              </Text>
+            </View>
+            {item.isOffline && !item.synced && (
+              <View
+                style={[
+                  styles.statusBadge,
+                  { backgroundColor: "#FF9800" + "30", marginLeft: 8 },
+                ]}
+              >
+                <Text style={[styles.statusText, { color: "#FF9800" }]}>
+                  Pending Sync
+                </Text>
+              </View>
+            )}
           </View>
 
           <TouchableOpacity
@@ -201,14 +314,15 @@ const ReceiptsScreen = ({ navigation }) => {
         No Receipts Found
       </Text>
       <Text style={[styles.emptyStateText, { color: theme.colors.gray }]}>
-        You haven't created any receipts yet
+        {networkStatus
+          ? "You haven't created any receipts yet"
+          : "No receipts available offline. Create receipts while offline or connect to internet to sync."}
       </Text>
       <Button
         onPress={() => navigation.navigate("NewReceipt")}
         style={styles.createButton}
       >
         <Text style={{ color: "white", fontWeight: "600" }}>
-          {" "}
           Create Your First Receipt
         </Text>
       </Button>
@@ -223,7 +337,9 @@ const ReceiptsScreen = ({ navigation }) => {
         <View style={styles.loadingContainer}>
           <ActivityIndicator size="large" color={theme.colors.primary} />
           <Text style={[styles.loadingText, { color: theme.colors.text }]}>
-            Loading receipts...
+            {networkStatus
+              ? "Loading receipts..."
+              : "Loading offline receipts..."}
           </Text>
         </View>
       </SafeAreaView>
@@ -235,15 +351,66 @@ const ReceiptsScreen = ({ navigation }) => {
       style={[styles.container, { backgroundColor: theme.colors.background }]}
     >
       <View style={styles.header}>
-        <Text style={[styles.headerTitle, { color: theme.colors.text }]}>
-          My Receipts ({filteredReceipts.length})
-        </Text>
-        <TouchableOpacity
-          style={[styles.addButton, { backgroundColor: theme.colors.primary }]}
-          onPress={() => navigation.navigate("NewReceipt")}
-        >
-          <Ionicons name="add" size={24} color="white" />
-        </TouchableOpacity>
+        <View style={styles.headerLeft}>
+          <Text style={[styles.headerTitle, { color: theme.colors.text }]}>
+            My Receipts ({filteredReceipts.length})
+          </Text>
+          <View style={styles.statusRow}>
+            <View
+              style={[
+                styles.networkStatus,
+                { backgroundColor: networkStatus ? "#4CAF50" : "#FF9800" },
+              ]}
+            >
+              <Ionicons
+                name={networkStatus ? "wifi" : "wifi-off"}
+                size={12}
+                color="white"
+              />
+              <Text style={styles.networkStatusText}>
+                {networkStatus ? "Online" : "Offline"}
+              </Text>
+            </View>
+            {syncing && (
+              <View
+                style={[
+                  styles.networkStatus,
+                  { backgroundColor: "#2196F3", marginLeft: 8 },
+                ]}
+              >
+                <ActivityIndicator size={10} color="white" />
+                <Text style={styles.networkStatusText}>Syncing...</Text>
+              </View>
+            )}
+          </View>
+          {syncStatus && (
+            <Text style={[styles.syncStatusText, { color: theme.colors.gray }]}>
+              {syncStatus}
+            </Text>
+          )}
+        </View>
+        <View style={styles.headerButtons}>
+          {networkStatus && !syncing && (
+            <TouchableOpacity
+              style={[
+                styles.syncButton,
+                { backgroundColor: theme.colors.secondary },
+              ]}
+              onPress={performSync}
+            >
+              <Ionicons name="sync" size={20} color="white" />
+            </TouchableOpacity>
+          )}
+          <TouchableOpacity
+            style={[
+              styles.addButton,
+              { backgroundColor: theme.colors.primary },
+            ]}
+            onPress={() => navigation.navigate("NewReceipt")}
+          >
+            <Ionicons name="add" size={24} color="white" />
+          </TouchableOpacity>
+        </View>
       </View>
 
       <View style={styles.searchContainer}>
@@ -257,7 +424,7 @@ const ReceiptsScreen = ({ navigation }) => {
       <FlatList
         data={filteredReceipts}
         renderItem={renderReceiptItem}
-        keyExtractor={(item) => item.id}
+        keyExtractor={(item) => `${item.id}_${item.serial || ""}`}
         contentContainerStyle={styles.listContainer}
         refreshing={refreshing}
         onRefresh={onRefresh}
@@ -379,6 +546,48 @@ const styles = StyleSheet.create({
   },
   createButton: {
     marginTop: 16,
+  },
+  headerLeft: {
+    flex: 1,
+  },
+  networkStatus: {
+    flexDirection: "row",
+    alignItems: "center",
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 12,
+    alignSelf: "flex-start",
+  },
+  networkStatusText: {
+    color: "white",
+    fontSize: 10,
+    fontWeight: "500",
+    marginLeft: 4,
+  },
+  headerButtons: {
+    flexDirection: "row",
+    alignItems: "center",
+  },
+  syncButton: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    justifyContent: "center",
+    alignItems: "center",
+    marginRight: 8,
+  },
+  statusRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    marginTop: 4,
+  },
+  statusContainer: {
+    flexDirection: "row",
+    alignItems: "center",
+  },
+  syncStatusText: {
+    fontSize: 11,
+    marginTop: 2,
   },
 });
 
